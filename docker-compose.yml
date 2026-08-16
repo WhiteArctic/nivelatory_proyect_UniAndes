@@ -1,0 +1,146 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-okf}
+      POSTGRES_USER: ${POSTGRES_USER:-okf}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:8222/healthz >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    command: server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-okfminio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    volumes:
+      - minio_data:/data
+    networks: [backend]
+
+  migrate:
+    image: migrate/migrate:v4.17.1
+    command: ["-path", "/migrations", "-database", "postgres://${POSTGRES_USER:-okf}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-okf}?sslmode=disable", "up"]
+    volumes:
+      - ./backend/migrations:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [backend]
+    restart: "no"
+
+  api:
+    build:
+      context: ./backend
+    command: ["./api"]
+    environment: &app_env
+      APP_ENV: development
+      HTTP_ADDR: :8080
+      DATABASE_URL: postgres://${POSTGRES_USER:-okf}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-okf}?sslmode=disable
+      NATS_URL: nats://nats:4222
+      NATS_STREAM: JOBS
+      NATS_SUBJECT: jobs.created
+      NATS_ACK_WAIT: ${NATS_ACK_WAIT:-2m}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-okfminio}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: okf
+      MINIO_USE_SSL: "false"
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
+      JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-3}
+      WORKER_PROCESSING_DELAY: ${WORKER_PROCESSING_DELAY:-0s}
+      WORKER_LEASE_DURATION: ${WORKER_LEASE_DURATION:-90s}
+      WORKER_HEARTBEAT_INTERVAL: ${WORKER_HEARTBEAT_INTERVAL:-30s}
+      WORKER_JOB_TIMEOUT: ${WORKER_JOB_TIMEOUT:-10m}
+      WORKER_RETRY_BASE_DELAY: ${WORKER_RETRY_BASE_DELAY:-2s}
+      WORKER_RETRY_MAX_DELAY: ${WORKER_RETRY_MAX_DELAY:-30s}
+      DEMO_FORCE_INVALID_BUNDLE: ${DEMO_FORCE_INVALID_BUNDLE:-false}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [backend, edge]
+
+  worker:
+    build:
+      context: ./backend
+    command: ["./worker"]
+    environment: *app_env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      nats:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    networks: [backend]
+
+  go-test:
+    build:
+      context: ./backend
+      target: build
+    working_dir: /src
+    command: ["go", "test", "./..."]
+    profiles: ["test"]
+
+  go-integration-test:
+    build:
+      context: ./backend
+      target: build
+    working_dir: /src
+    command: ["go", "test", "-tags=integration", "./cmd/worker", "-run", "TestStaleWorkerCannotDeletePublishedBundle", "-v"]
+    environment: *app_env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
+    networks: [backend]
+    profiles: ["integration-test"]
+
+  frontend:
+    build:
+      context: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+    networks: [edge]
+
+networks:
+  edge:
+  backend:
+    internal: true
+
+volumes:
+  postgres_data:
+  minio_data:
+  nats_data:
